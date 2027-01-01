@@ -68,7 +68,13 @@
     if (!live) { db.staff = db.staff.filter(x => x.id !== id); demoSave(); setUser(); emit(); return; }
     return settle(fs.collection("staff").doc(id).delete());
   };
-  Store.currentDay = () => db.state.dayId ? db.days.find(d => d.id === db.state.dayId) || null : null;
+  // A cashier's own login may not read the day (bread, float, counts), only that it is open and since when.
+  Store.currentDay = () => {
+    const id = db.state.dayId; if (!id) return null;
+    const d = db.days.find(x => x.id === id);
+    if (d) return d;
+    return live && Store.account && Store.account.role !== "owner" ? { id, openedAt: db.state.openedAt || Date.now(), status: "open" } : null;
+  };
 
   // ---------- Demo mode ----------
   const KEY = "kababjiji-demo-v1";
@@ -93,11 +99,47 @@
   const stamp = d => ({ ...d, by: Store.user.id, byName: Store.user.name || "", ...(Store.person ? { personId: Store.person.id } : {}), at: firebase.firestore.FieldValue.serverTimestamp() });
   // Firestore saves on the device at once and uploads by itself when the internet is back,
   // so never block the till waiting for the upload. Online, wait a moment so a refusal still shows.
-  const settle = p => Promise.race([p, new Promise(ok => setTimeout(ok, navigator.onLine ? 1500 : 0))]);
+  // A refusal that comes later, after the till has moved on, is shown too.
+  const settle = p => {
+    let late = false;
+    p.catch(e => { if (late) { console.error(e); if (Store.onError) Store.onError(e); } });
+    return Promise.race([p, new Promise(ok => setTimeout(() => { late = true; ok(); }, navigator.onLine ? 1500 : 0))]);
+  };
 
-  function watch(ref, set) {
+  // Sales sent but not yet confirmed by the server, kept on the device so a sale that never arrives is reported
+  // even if the app was closed in between.
+  const BOX = "kj-unsent";
+  const boxRead = () => { try { return JSON.parse(localStorage.getItem(BOX)) || {}; } catch (e) { return {}; } };
+  const boxEdit = f => { const b = boxRead(); f(b); try { localStorage.setItem(BOX, JSON.stringify(b)); } catch (e) {} };
+  const boxFail = id => { boxEdit(b => { if (b[id]) b[id].failed = true; }); emit(); };
+  function sendSale(id, s, p) {
+    boxEdit(b => { b[id] = { no: s.no || null, t: s.t, totalL: s.totalL, label: s.label || "", acc: Store.account.id }; });
+    p.then(() => { boxEdit(b => { delete b[id]; }); emit(); }, e => { console.error("sale", e); boxFail(id); if (Store.onError) Store.onError(e); });
+  }
+  Store.lostSales = () => live && Store.account ? Object.values(boxRead()).filter(x => x.failed && x.acc === Store.account.id) : [];
+  Store.clearLost = () => { const me = Store.account.id; boxEdit(b => { for (const k of Object.keys(b)) if (b[k].failed && b[k].acc === me) delete b[k]; }); emit(); };
+  // At start: sales from the last time the app was open must be on the server once everything waiting is sent.
+  async function checkUnsent() {
+    const me = Store.account.id, old = Object.entries(boxRead()).filter(([, x]) => x.acc === me && !x.failed).map(([id]) => id);
+    if (!old.length) return;
+    await fs.waitForPendingWrites();
+    for (const id of old) {
+      let there;
+      // A cashier is refused a sale that is not there, because it has no owner to match.
+      try { there = (await fs.collection("sales").doc(id).get({ source: "server" })).exists; }
+      catch (e) { if (e.code !== "permission-denied") return; there = false; }
+      if (there) boxEdit(b => { delete b[id]; }); else boxFail(id);
+    }
+  }
+
+  // sure: an empty answer counts only when it comes from the server. If the connection drops on the first load,
+  // the device has no copy yet and Firestore answers "empty": wait, never take that for a new shop.
+  function watch(ref, set, sure) {
     let first = true;
-    return new Promise(ok => unsubs.push(ref.onSnapshot(s => { set(s); if (first) { first = false; ok(); } else emit(); },
+    return new Promise(ok => unsubs.push(ref.onSnapshot({ includeMetadataChanges: !!sure }, s => {
+      if (first && sure && s.metadata.fromCache && (s.docs ? s.empty : !s.exists)) return;
+      if (!first && s.docs && !s.docChanges().length) return;
+      set(s); if (first) { first = false; ok(); } else emit(); },
       err => { console.error(err); if (first) { first = false; ok(); } })));
   }
   function watchSales() {
@@ -106,9 +148,10 @@
     if (salesUnsub) salesUnsub(); if (checksUnsub) checksUnsub();
     salesUnsub = checksUnsub = null; salesDay = d; db.sales = []; db.checks = [];
     if (!d) { emit(); return; }
-    // Open checks (eat first, pay later): every till sees all of today's open checks.
-    checksUnsub = fs.collection("checks").where("dayId", "==", d).where("status", "==", "open")
-      .onSnapshot(s => { db.checks = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => a.t - b.t); emit(); }, err => console.error("checks", err));
+    // Open checks (eat first, pay later): every till sees all of today's open checks, and any from the last
+    // days that arrived after their day was closed, so they can still be paid.
+    checksUnsub = fs.collection("checks").where("status", "==", "open")
+      .onSnapshot(s => { db.checks = s.docs.map(x => ({ id: x.id, ...x.data() })).filter(c => c.dayId === d || c.t > Date.now() - 3 * 864e5).sort((a, b) => a.t - b.t); emit(); }, err => console.error("checks", err));
     let q = fs.collection("sales").where("dayId", "==", d);
     // A cashier only loads their own sales of today (for order numbers), never the day's totals.
     if (Store.account.role !== "owner") q = q.where("by", "==", Store.user.id);
@@ -121,29 +164,55 @@
     const jobs = [
       // Unpaid debts stay open across days until the client pays.
       watch(fs.collection("debts").where("status", "==", "open"), s => { db.debts = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => a.t - b.t); }),
-      watch(fs.collection("staff"), s => { db.staff = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.order || 0) - (b.order || 0)); setUser(); }),
-      watch(fs.collection("settings").doc("main"), s => { db.settings = { ...DEFAULT_SETTINGS, ...(s.exists ? s.data() : {}) }; }),
-      watch(fs.collection("menu"), s => { db.menu = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.order || 0) - (b.order || 0)); }),
-      watch(fs.collection("state").doc("current"), s => { db.state = s.exists ? s.data() : {}; if (Store.ready) watchSales(); })
+      watch(fs.collection("staff"), s => { db.staff = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.order || 0) - (b.order || 0)); setUser(); }, true),
+      watch(fs.collection("settings").doc("main"), s => { db.settings = { ...DEFAULT_SETTINGS, ...(s.exists ? s.data() : {}) }; }, true),
+      watch(fs.collection("menu"), s => { db.menu = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.order || 0) - (b.order || 0)); }, true),
+      watch(fs.collection("state").doc("current"), s => { db.state = s.exists ? s.data() : {}; if (Store.ready) watchSales(); }, true)
     ];
     if (owner) {
-      jobs.push(watch(fs.collection("days"), s => { db.days = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => a.openedAt - b.openedAt); }));
+      jobs.push(watch(fs.collection("days"), s => { db.days = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => a.openedAt - b.openedAt); }, true));
       // Clients & debts page: every debt ever, paid or not.
       jobs.push(watch(fs.collection("debts"), s => { db.allDebts = s.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => b.t - a.t); }));
       jobs.push(watch(fs.collection("users"), s => { db.users = s.docs.map(x => ({ id: x.id, ...x.data() })); }));
     }
     await Promise.all(jobs);
-    // First owner login on a new project: put in the starting menu and settings.
-    if (owner && !db.menu.length) await Store.saveMenu(DEFAULT_MENU.map(x => ({ ...x })));
-    // Pepsi, 7Up, Diet, Mirinda... are sold and counted as one "Soft Drink".
-    if (owner && window.Calc) { const m = Calc.mergeSoft(db.menu); if (m) await Store.saveMenu(m); }
-    // Once: put in the PIN people for the shared till.
-    if (owner && !db.staff.length && !db.settings.staffSeeded) {
-      const b = fs.batch(); DEFAULT_STAFF.forEach(({ id, ...x }) => b.set(fs.collection("staff").doc(id), x));
-      b.set(fs.collection("settings").doc("main"), { staffSeeded: true }, { merge: true }); await settle(b.commit());
-    }
     setUser();
     Store.ready = true; watchSales(); emit();
+    checkUnsent().catch(e => console.warn("unsent", e));
+    if (owner) seed(unsubs);
+  }
+  // Starting menu and PIN people on a new project, and old drink items folded into "Soft Drink".
+  // Decided on what the server holds now and written in transactions, which fail without internet instead of
+  // waiting on the device and overwriting the real menu and PINs later.
+  async function seed(session) {
+    const menu = fs.collection("menu"), staff = fs.collection("staff"), main = fs.collection("settings").doc("main");
+    const server = async c => (await c.get({ source: "server" })).docs.map(x => x.ref);
+    try {
+      if (!db.menu.length && !(await server(menu)).length) await fs.runTransaction(async tx => {
+        if ((await tx.get(menu.doc(DEFAULT_MENU[0].id))).exists) return;
+        DEFAULT_MENU.forEach(({ id, ...x }, i) => tx.set(menu.doc(id), { ...x, order: i + 1 }));
+      });
+      // Pepsi, 7Up, Diet, Mirinda... are sold and counted as one "Soft Drink".
+      if (Calc.mergeSoft(db.menu)) {
+        const refs = await server(menu);
+        await fs.runTransaction(async tx => {
+          const now = (await Promise.all(refs.map(r => tx.get(r)))).filter(x => x.exists).map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.order || 0) - (b.order || 0));
+          const m = Calc.mergeSoft(now); if (!m) return;
+          const keep = new Set(m.map(x => x.id));
+          now.filter(x => !keep.has(x.id)).forEach(x => tx.delete(menu.doc(x.id)));
+          m.forEach(({ id, ...x }, i) => tx.set(menu.doc(id), { ...x, order: i + 1 }));
+        });
+      }
+      // Once: put in the PIN people for the shared till.
+      if (!db.staff.length && !db.settings.staffSeeded && !(await server(staff)).length) await fs.runTransaction(async tx => {
+        const s = await tx.get(main); if (s.exists && s.data().staffSeeded) return;
+        DEFAULT_STAFF.forEach(({ id, ...x }) => tx.set(staff.doc(id), x));
+        tx.set(main, { staffSeeded: true }, { merge: true });
+      });
+    } catch (e) {
+      console.warn("seed", e);
+      setTimeout(() => { if (session === unsubs) seed(session); }, 30000); // no internet: try again later
+    }
   }
 
   Store.init = function () {
@@ -253,7 +322,7 @@
   Store.addSale = sale => {
     if (!live) { const s = { id: uid(), ...sale, by: Store.user.id, byName: Store.user.name, ...(Store.person ? { personId: Store.person.id } : {}) }; db.sales.push(s); demoSave(); emit(); return s; }
     const ref = fs.collection("sales").doc(), s = stamp(sale);
-    settle(ref.set(s)).catch(e => { console.error(e); if (Store.onError) Store.onError(e); });
+    sendSale(ref.id, s, ref.set(s));
     return { id: ref.id, ...s };
   };
   // Open checks. A check is saved with its lines; paying it makes a normal sale and marks the check paid.
@@ -270,7 +339,7 @@
     if (!live) { const s = Store.addSale({ ...sale, checkId: id }); db.checks = db.checks.filter(c => c.id !== id); demoSave(); emit(); return s; }
     const ref = fs.collection("sales").doc(), s = stamp({ ...sale, checkId: id }), b = fs.batch();
     b.set(ref, s); b.update(fs.collection("checks").doc(id), { status: "paid", saleId: ref.id, paidBy: Store.user.name || "" });
-    settle(b.commit()).catch(e => { console.error(e); if (Store.onError) Store.onError(e); });
+    sendSale(ref.id, s, b.commit());
     return { id: ref.id, ...s };
   };
   // Debt: the client takes the food now and pays another day. Saved as a sale with no money in the drawer,
@@ -286,7 +355,7 @@
     b.set(sref, s);
     b.set(dref, stamp({ ...client, lines: sale.lines, totalL: sale.totalL, rate: sale.rate, dayId: sale.dayId, t: sale.t, saleId: sref.id, status: "open" }));
     if (checkId) b.update(fs.collection("checks").doc(checkId), { status: "debt", debtId: dref.id, paidBy: Store.user.name || "" });
-    settle(b.commit()).catch(e => { console.error(e); if (Store.onError) Store.onError(e); });
+    sendSale(sref.id, s, b.commit());
     return { id: sref.id, ...s };
   };
   // A client pays an old debt: the money goes into today's drawer as a debt payment (not a new sale).
@@ -298,7 +367,7 @@
     const sref = fs.collection("sales").doc(), b = fs.batch(), s = stamp(sale);
     b.set(sref, s);
     b.update(fs.collection("debts").doc(id), { status: "paid", paidAt: Date.now(), paidDayId: pay.dayId, paidSaleId: sref.id, paidBy: Store.user.name || "" });
-    settle(b.commit()).catch(e => { console.error(e); if (Store.onError) Store.onError(e); });
+    sendSale(sref.id, s, b.commit());
     return { id: sref.id, ...s };
   };
   Store.cancelCheck = id => {
@@ -315,6 +384,11 @@
     if (!live) return [...(db.salesArchive || []), ...db.sales].filter(x => x.t >= from && x.t < to);
     const q = await fs.collection("sales").where("t", ">=", from).where("t", "<", to).get();
     return q.docs.map(x => ({ id: x.id, ...x.data() }));
+  };
+  // Every sale of one day, including those that arrived after it was closed (owner only).
+  Store.fetchDaySales = async id => {
+    if (!live) return (db.salesArchive || []).filter(x => x.dayId === id);
+    return (await fs.collection("sales").where("dayId", "==", id).get()).docs.map(x => ({ id: x.id, ...x.data() }));
   };
   Store.resetDemo = () => { try { localStorage.removeItem(KEY); } catch (e) {} demoLoad(); Store.account = { ...db.users[0] }; setUser(); emit(); };
 

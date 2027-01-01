@@ -125,3 +125,44 @@ test("soft drinks: Pepsi, 7Up, Diet, Mirinda become one Soft Drink", () => {
   assert.strictEqual(r.soft.missing, 1);
   assert.strictEqual(r.water.missing, 0);
 });
+
+test("typed amounts: decimal comma and thousands comma", () => {
+  const cases = { "5,50": 5.5, "5,5": 5.5, "0,75": 0.75, "5.50": 5.5, "150,000": 150000, "1,574,000": 1574000, "1,500": 1500, "150 000": 150000,
+    "1,574.50": 1574.5, "1.574,50": 1574.5, "1,574,000.50": 1574000.5, "537,0000": 5370000, "89500": 89500, "5,": 5, "": 0, "abc": 0, "-5,50": -5.5 };
+  for (const [t, n] of Object.entries(cases)) assert.strictEqual(C.num(t), n, t);
+  assert.strictEqual(C.num(null), 0);
+  assert.strictEqual(C.num((1574000).toLocaleString("en-US")), 1574000);
+});
+
+test("a mid-day count is not short because of what happened after it", () => {
+  const at = (t, x) => ({ ...x, t });
+  const morning = at(100, sale([sw(2)], 0, 1074000, 0)), later = [at(300, sale([sw(3), pepsi(1)], 0, 1761000, 0))];
+  const snap = C.countSnap(day, lpb, []);
+  const counted = { ...day, breadCount: { bundles: 19, loose: 4, t: 200, ...snap }, cashCount: { usd: 0, lbp: 2074000, t: 210 } };
+  const check = (d, sales, checks) => {
+    const b = C.breadCheck(d, C.summaryAt(d, sales, lpb, checks, d.breadCount), lpb, 537000);
+    return { b, c: C.cashCheck(d, C.summaryAt(d, sales, lpb, checks, d.cashCount), rate, b) };
+  };
+  // More sales, a delivery and moved bread after the count change nothing.
+  const d2 = { ...counted, addedLoaves: 12, breadMoves: [{ type: "move", loaves: 6, t: 250 }] };
+  for (const [d, sales] of [[counted, [morning]], [counted, [morning, ...later]], [d2, [morning, ...later]]]) {
+    const { b, c } = check(d, sales, []);
+    assert.strictEqual(b.missing, 0); assert.strictEqual(c.diff, 0); assert.strictEqual(c.diffBread, 0);
+  }
+  // Money really missing at the count is still found afterwards.
+  const s = check({ ...counted, cashCount: { usd: 0, lbp: 1537000, t: 210 } }, [morning, ...later], []);
+  assert.strictEqual(s.c.diff, -537000);
+  // Bread counted first, cash counted after more sales.
+  const e = check({ ...counted, cashCount: { usd: 0, lbp: 3835000, t: 400 } }, [morning, ...later], []);
+  assert.strictEqual(e.c.diff, 0); assert.strictEqual(e.c.diffBread, 0);
+});
+
+test("a mid-day count with a check that is paid later stays correct", () => {
+  const chk = { id: "k1", t: 50, lines: [sw(2)] };
+  const d = { ...day, breadCount: { bundles: 19, loose: 4, t: 200, ...C.countSnap(day, lpb, [chk]) } };
+  const miss = (sales, checks) => C.breadCheck(d, C.summaryAt(d, sales, lpb, checks, d.breadCount), lpb, 537000).missing;
+  assert.strictEqual(miss([], [chk]), 0);
+  assert.strictEqual(miss([{ ...sale([sw(2)], 0, 1074000, 0), t: 300, checkId: "k1" }], []), 0);
+  // Paid before the count on a device that synced after it: counted once.
+  assert.strictEqual(miss([{ ...sale([sw(2)], 0, 1074000, 0), t: 150, checkId: "k1" }], []), 0);
+});
