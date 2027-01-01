@@ -9,6 +9,9 @@ service cloud.firestore {
     // The very first account claims "owner" once, in the same write that creates state/owner.
     function claimsOwner(uid) { return request.resource.data.role == "owner" && !exists(ownerDoc()) && getAfter(ownerDoc()).data.uid == uid; }
     function owner() { return role() == "owner"; }
+    // A sale or check made without internet may arrive after the owner has closed its day, so the day must
+    // exist but does not have to be the open one. Refusing it would lose the sale.
+    function realDay(id) { return id is string && exists(/databases/$(db)/documents/days/$(id)); }
     function staff() { return role() in ["cashier", "owner"]; }
 
     // Each person reads their own profile; the owner manages everyone.
@@ -38,12 +41,12 @@ service cloud.firestore {
     // Days hold the bread, float, counts and results: owner only.
     match /days/{id} { allow read, write: if owner(); }
 
-    // Open checks (eat first, pay later): staff open them for today, add items and mark them paid;
+    // Open checks (eat first, pay later): staff open them for a day, add items and mark them paid;
     // only the owner cancels or deletes one.
     match /checks/{id} {
       allow read: if staff();
       allow create: if staff() && request.resource.data.by == request.auth.uid && request.resource.data.status == "open"
-        && request.resource.data.dayId == get(/databases/$(db)/documents/state/current).data.dayId;
+        && realDay(request.resource.data.dayId);
       allow update: if owner() || (staff() && resource.data.status == "open" && request.resource.data.dayId == resource.data.dayId
         && request.resource.data.status in ["open", "paid", "debt"]);
       allow delete: if owner();
@@ -64,7 +67,7 @@ service cloud.firestore {
     match /sales/{id} {
       allow read: if owner() || (staff() && resource.data.by == request.auth.uid);
       allow create: if staff() && request.resource.data.by == request.auth.uid && request.resource.data.void == false
-        && request.resource.data.dayId == get(/databases/$(db)/documents/state/current).data.dayId;
+        && realDay(request.resource.data.dayId);
       allow update, delete: if owner();
     }
   }

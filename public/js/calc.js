@@ -3,6 +3,17 @@
 (function (root) {
   const C = {};
 
+  // Reads a typed amount. A comma is a thousands separator in "150,000" and "1,574,000", but a decimal comma
+  // when one or two digits follow it ("5,50"). With both signs, the last one is the decimal: "1,574.50", "1.574,50".
+  C.num = v => {
+    let s = String(v ?? "").replace(/\s/g, "");
+    const c = s.lastIndexOf(","), d = s.lastIndexOf(".");
+    if (c >= 0 && d >= 0) s = c > d ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
+    else if (/^[^,]*,\d{1,2}$/.test(s)) s = s.replace(",", ".");
+    else s = s.replace(/,/g, "");
+    const n = parseFloat(s); return isFinite(n) ? n : 0;
+  };
+
   C.priceL = (item, rate) => item.cur === "USD" ? Math.round(item.amount * rate) : Math.round(item.amount);
 
   // 125 loaves at 6 a bundle -> 20 bundles + 5 loose
@@ -62,6 +73,26 @@
     };
   };
 
+  // What to keep with a bread count, so it can still be judged later in the day: the bread the shop had had
+  // so far, and the loaves on each open check.
+  C.countSnap = (day, lpb, checks) => ({ total: C.breadTotal(day, lpb),
+    checks: Object.fromEntries((checks || []).map(c => [c.id, c.lines.reduce((a, l) => a + (l.bread || 0) * l.qty, 0)])) });
+
+  // The day as it stood when something was counted. A count is compared with this, never with later sales,
+  // deliveries or moved bread, which would look like missing money or loaves.
+  C.summaryAt = (day, sales, lpb, checks, count) => {
+    const t = count.t || Infinity, before = (sales || []).filter(s => s.t <= t);
+    const sum = C.summary(day, before, lpb);
+    const settled = new Set(before.map(s => s.checkId).filter(Boolean)), snap = count.checks || {};
+    let onChecks = 0;
+    for (const [id, n] of Object.entries(snap)) if (!settled.has(id)) onChecks += n;
+    // Checks opened before the count on a device that only synced afterwards.
+    for (const c of checks || []) if (!(c.id in snap) && (c.t || 0) <= t) for (const l of c.lines) onChecks += (l.bread || 0) * l.qty;
+    const total = count.total != null ? count.total
+      : C.breadTotal({ ...day, breadMoves: (day.breadMoves || []).filter(m => !m.t || m.t <= t) }, lpb);
+    return { ...sum, breadTotal: total, checkBread: onChecks, breadLeft: total - sum.breadSold - onChecks };
+  };
+
   // Bread count: loaves physically left vs what the sales say should be left.
   C.breadCheck = (day, sum, lpb, fallbackLoafL) => {
     if (!day || !day.breadCount) return null;
@@ -82,7 +113,11 @@
     const out = { counted, expected, diff: counted - expected, usd: day.cashCount.usd, lbp: day.cashCount.lbp };
     if (bread && !bread.invalid) {
       const float = Math.round(day.openLBP || 0) + Math.round((day.openUSD || 0) * rate);
-      out.byBread = float + Math.round(bread.paidUsed * bread.loafL) + sum.otherL - (sum.debtL || 0) + (sum.debtPaidL || 0);
+      // Paid sandwiches when the cash was counted, plus the loaves the bread count found missing.
+      // (The bread may have been counted at another time than the cash.)
+      const loafL = sum.loafL || bread.loafL;
+      out.paidUsed = sum.breadSold + bread.missing; out.loafL = loafL;
+      out.byBread = float + Math.round(out.paidUsed * loafL) + sum.otherL - (sum.debtL || 0) + (sum.debtPaidL || 0);
       out.diffBread = counted - out.byBread;
     }
     return out;

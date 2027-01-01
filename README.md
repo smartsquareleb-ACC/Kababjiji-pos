@@ -25,3 +25,6 @@ The first account created in the app becomes the owner. Everyone after that wait
 
 ## Data (Firestore)
 `settings/main {rate, lpb, tol}`, `menu {name, ar, amount, cur, bread, color, big, order}`, `state/current {dayId}`, `days {startBundles, startLoose, addedLoaves, openUSD, openLBP, breadCount, cashCount, status, summary}`, `sales {dayId, no, t, lines, totalL, rate, paidUSD, paidLBP, changeUSD, changeLBP, void, by, byName, at}`, `users {name, email, role: pending|cashier|owner|blocked}`. Rules in `firestore.rules`: cashiers read the menu and add their own sales; days, totals and everything else are owner only.
+
+A sale made without internet is accepted even if its day was closed before it arrived; the closing report then shows it under "Arrived after closing". If the server refuses a sale, a red message stays on that device until someone taps it.
+

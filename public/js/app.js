@@ -3,7 +3,7 @@
   const SHOP = { name: "KABAB JIJI", place: "Batroun", phone: "81536003", footer: "Sahtein w hana! Thanks for visiting KABAB JIJI" };
   const db = Store.db;
   const $ = id => document.getElementById(id);
-  const num = v => { const n = parseFloat(String(v ?? "").replace(/[, ]/g, "")); return isFinite(n) ? n : 0; };
+  const num = Calc.num;
   const S = () => db.settings;
   const R = () => S().rate;
   // Language: English or Lebanese Arabic, remembered on this device.
@@ -42,7 +42,10 @@
   const readDrinks = pre => { const o = {}; drinks().forEach(i => { const el = $(pre + i.id); if (el && el.value.trim() !== "") o[i.id] = Math.max(0, Math.round(num(el.value))); }); return o; };
   const sum = () => Calc.summary(day(), db.sales, S().lpb, db.checks);
   const menuLoafL = () => { const it = db.menu.find(i => i.bread > 0); return it ? priceL(it) / it.bread : 0; };
-  const bread = () => Calc.breadCheck(day(), sum(), S().lpb, menuLoafL());
+  // A count is judged against the sales and bread up to the moment it was made, not against what came after.
+  const sumAt = count => Calc.summaryAt(day(), db.sales, S().lpb, db.checks, count);
+  const bread = () => { const c = day() && day().breadCount; return c ? Calc.breadCheck(day(), sumAt(c), S().lpb, menuLoafL()) : null; };
+  const countedAt = count => count.t ? `<p class="hint" style="margin-top:10px">${T(`Counted at ${fmtTime(count.t)}, compared with everything up to then. Count again to check what came after.`, `انعدّ الساعة ${fmtTime(count.t)}، ومقارن مع كل شي لهالوقت. عدّ مرة تانية لتفحص اللي صار بعدو.`)}</p>` : "";
 
   /* ---------- nav ---------- */
   let currentView = "sell";
@@ -292,10 +295,11 @@
     <dt>${T("Loaves per bundle", "أرغفة بالربطة")}</dt><dd>${S().lpb}</dd>`;
     const c = bread(), el = $("breadVerdict");
     if (!c) { el.innerHTML = ""; return; }
-    if (c.invalid) { el.innerHTML = `<div class="verdict warn"><div class="h">${T("Check the count", "راجع العدّ")}</div><p>${T(`You counted ${breadText(c.counted)} but the day only had ${breadText(sum().breadTotal)}. Count again, or add the bread that was delivered first.`, `عدّيت ${breadText(c.counted)} بس النهار كان فيه ${breadText(sum().breadTotal)} بس. عدّ مرة تانية، أو زيد الخبز اللي وصل أول.`)}</p></div>`; return; }
+    if (c.invalid) { el.innerHTML = `<div class="verdict warn"><div class="h">${T("Check the count", "راجع العدّ")}</div><p>${T(`You counted ${breadText(c.counted)} but the day only had ${breadText(c.counted + c.used)}. Count again, or add the bread that was delivered first.`, `عدّيت ${breadText(c.counted)} بس النهار كان فيه ${breadText(c.counted + c.used)} بس. عدّ مرة تانية، أو زيد الخبز اللي وصل أول.`)}</p></div>`; return; }
     if (c.missing > 0) el.innerHTML = `<div class="verdict bad"><div class="h">${T(`${c.missing} loaves not rung up`, `${c.missing} رغيف ما انسجلوا`)}</div><p>${T(`${c.used} loaves were used but only ${c.sold} sandwiches were sold${c.onChecks ? ` and ${c.onChecks} are on open checks` : ""}. That is about <b>${L(c.missingL)}</b> (${U(LtoU(c.missingL))}) missing, unless bread was thrown away or eaten by staff.`, `انصرف ${c.used} رغيف بس انباع ${c.sold} سندويشة بس${c.onChecks ? ` و${c.onChecks} عالحسابات المفتوحة` : ""}. يعني تقريباً <b>${L(c.missingL)}</b> (${U(LtoU(c.missingL))}) ناقصين، إلا إذا الخبز انكب أو أكلو الموظفين.`)}</p></div>`;
     else if (c.missing < 0) el.innerHTML = `<div class="verdict warn"><div class="h">${T(`${-c.missing} extra loaves on the shelf`, `${-c.missing} رغيف زيادة عالرف`)}</div><p>${T("More bread is left than expected. Check the count, or bread was added without being entered.", "باقي خبز أكتر من المتوقع. راجع العدّ، أو في خبز انزاد وما انسجل.")}</p></div>`;
     else el.innerHTML = `<div class="verdict good"><div class="h">${T("Bread matches sales", "الخبز مظبوط مع البيع")}</div><p>${T(`${c.used} loaves used, ${c.sold} sandwiches sold.`, `انصرف ${c.used} رغيف، وانباع ${c.sold} سندويشة.`)}</p></div>`;
+    el.innerHTML += countedAt(d.breadCount);
   }
   function renderDrinksPanel() {
     const d = day(); if (!d) return;
@@ -330,7 +334,7 @@
     const bundles = Math.max(0, Math.round(num($("cntBundles").value))), loose = Math.max(0, Math.round(num($("cntLoose").value)));
     const counted = bundles * S().lpb + loose, total = sum().breadTotal;
     if (counted > total) { toast(T(`That is ${counted} loaves, but today only had ${total}. Check the count or add the delivered bread first.`, `هيدا ${counted} رغيف، بس اليوم كان في ${total} بس. راجع العدّ أو زيد الخبز اللي وصل أول.`)); return; }
-    await Store.updateDay(day().id, { breadCount: { bundles, loose, t: Date.now() } }); render();
+    await Store.updateDay(day().id, { breadCount: { bundles, loose, t: Date.now(), ...Calc.countSnap(day(), S().lpb, db.checks) } }); render();
   });
 
   /* ---------- cash ---------- */
@@ -352,11 +356,11 @@
     <dt><b>${T("Dollars that should be in drawer", "الدولار اللي لازم يكون بالصندوق")}</b></dt><dd>${U(s.expUSD)}</dd>
     <dt><b>${T("Lira that should be in drawer", "الليرة اللي لازم تكون بالصندوق")}</b></dt><dd>${L(s.expLBP)}</dd>
     <dt>${T("All together at", "كلو سوا عسعر")} ${R().toLocaleString("en-US")}</dt><dd>${L(s.expLBP + Math.round(s.expUSD * R()))}</dd>`;
-    const b = bread(), c = Calc.cashCheck(d, s, R(), b);
+    const b = bread(), at = d.cashCount && sumAt(d.cashCount), c = at && Calc.cashCheck(d, at, R(), b);
     if (!c) { $("cashVerdict").innerHTML = ""; $("breadCashVerdict").innerHTML = ""; return; }
     $("cashVerdict").innerHTML = verdictMoney(c.diff, T("By sales", "حسب البيع")) +
-      `<dl class="kv" style="margin-top:10px"><dt>${T("Dollars counted / expected", "دولار معدود / متوقع")}</dt><dd>${U(c.usd)} / ${U(s.expUSD)}</dd><dt>${T("Lira counted / expected", "ليرة معدودة / متوقعة")}</dt><dd>${L(c.lbp)} / ${L(s.expLBP)}</dd></dl>`;
-    $("breadCashVerdict").innerHTML = b && !b.invalid ? verdictMoney(c.diffBread, T("By bread used", "حسب الخبز المصروف")) + `<p class="hint" style="margin-top:6px">${T(`Every loaf that left the shelf should be a paid sandwich. ${b.paidUsed} loaves used for paid sales × ${L(b.loafL)} + drinks and fries sold + starting float = ${L(c.byBread)} should be in the drawer.`, `كل رغيف طلع من الرف لازم يكون سندويشة مدفوعة. ${b.paidUsed} رغيف للبيع المدفوع × ${L(b.loafL)} + المشروبات والبطاطا + مصاري أول النهار = ${L(c.byBread)} لازم يكونوا بالصندوق.`)}</p>`
+      `<dl class="kv" style="margin-top:10px"><dt>${T("Dollars counted / expected", "دولار معدود / متوقع")}</dt><dd>${U(c.usd)} / ${U(at.expUSD)}</dd><dt>${T("Lira counted / expected", "ليرة معدودة / متوقعة")}</dt><dd>${L(c.lbp)} / ${L(at.expLBP)}</dd></dl>` + countedAt(d.cashCount);
+    $("breadCashVerdict").innerHTML = b && !b.invalid ? verdictMoney(c.diffBread, T("By bread used", "حسب الخبز المصروف")) + `<p class="hint" style="margin-top:6px">${T(`Every loaf that left the shelf should be a paid sandwich. ${c.paidUsed} loaves used for paid sales × ${L(c.loafL)} + drinks and fries sold + starting float = ${L(c.byBread)} should be in the drawer.`, `كل رغيف طلع من الرف لازم يكون سندويشة مدفوعة. ${c.paidUsed} رغيف للبيع المدفوع × ${L(c.loafL)} + المشروبات والبطاطا + مصاري أول النهار = ${L(c.byBread)} لازم يكونوا بالصندوق.`)}</p>`
       : b && b.invalid ? `<p class="hint" style="margin-top:10px">${T("The bread count on the Bread page is higher than the bread you had today. Fix it there to check the drawer against bread used.", "عدّ الخبز بصفحة الخبز أكتر من الخبز اللي كان عندك اليوم. صلّحو هونيك لتفحص الصندوق حسب الخبز.")}</p>`
       : `<p class="hint" style="margin-top:10px">${T("Count the bread on the Bread page to also check the drawer against bread used.", "عدّ الخبز بصفحة الخبز لتفحص الصندوق كمان حسب الخبز المصروف.")}</p>`;
   }
@@ -481,9 +485,15 @@
       ${h.drinks ? row(T("Drinks missing", "مشروبات ناقصة"), Object.values(h.drinks).filter(r => r.missing).map(r => `${esc(AR ? r.ar || r.name : r.name)} ${r.missing > 0 ? r.missing : "+" + -r.missing}`).join("، ") || "✓") + (h.drinksMissingL ? row(T("Drinks missing value", "قيمة المشروبات الناقصة"), L(h.drinksMissingL)) : "") : ""}
       ${row(T("Bread counted at close", "الخبز المعدود عالتسكير"), h.breadCounted)}${row(T("Loaves not rung up", "أرغفة ما انسجلت"), h.breadMissing)}
       ${row(T("Moved to main shop", "انتقل عالمحل الرئيسي"), h.closeMove)}${row(T("Waste", "تالف"), h.closeWaste)}${row(T("Kept for next day", "بقي للنهار الجاي"), h.breadLeftLoaves)}
-      ${row(T("Closed by", "سكّر"), h.closedBy ? esc(h.closedBy) : null)}</dl>
+      ${row(T("Closed by", "سكّر"), h.closedBy ? esc(h.closedBy) : null)}</dl><div id="drLate"></div>
       <div class="row" style="margin-top:10px"><button class="btn primary" id="drOk">${T("Close", "سكّر")}</button></div></div></div>`;
     $("drOk").addEventListener("click", closeModal);
+    // Sales made without internet can arrive after the day was closed; the figures above do not have them.
+    const box = $("drLate");
+    Store.fetchDaySales(id).then(sales => {
+      const n = Calc.summary(d, sales, S().lpb), late = n.totalL - h.salesL + (h.debtPaidL == null ? 0 : n.debtPaidL - h.debtPaidL);
+      if (late > 0) box.innerHTML = `<div class="verdict warn"><div class="h">${T("Arrived after closing", "وصل بعد التسكير")}: ${L(late)}</div><p>${T("Sales from a device that had no internet when the day was closed. They are in Reports, but not in the figures above.", "مبيع من جهاز ما كان عندو إنترنت وقت التسكير. موجود بالتقارير، بس مش بالأرقام اللي فوق.")}</p></div>`;
+    }).catch(e => console.warn("late sales", e));
   }
   $("history").addEventListener("click", e => { const r = e.target.closest("[data-day]"); if (r) dayReport(r.dataset.day); });
 
@@ -817,7 +827,7 @@
   function render() {
     const u = Store.user;
     $("demoBox").hidden = Store.live;
-    if (!Store.ready && Store.live) { showView("auth"); $("v-auth").innerHTML = `<div class="panel auth"><img class="biglogo" src="assets/logo.png" alt="Kabab Jiji"><p class="hint" style="text-align:center">${T("Loading…", "عم يحمّل…")}</p></div>`; $("nav").hidden = true; return; }
+    if (!Store.ready && Store.live) { showView("auth"); $("v-auth").innerHTML = `<div class="panel auth"><img class="biglogo" src="assets/logo.png" alt="Kabab Jiji"><p class="hint" style="text-align:center">${navigator.onLine ? T("Loading…", "عم يحمّل…") : T("No internet. The app opens by itself when the connection is back.", "ما في إنترنت. التطبيق بيفتح لحالو بس يرجع الخط.")}</p></div>`; $("nav").hidden = true; return; }
     $("btnSwitch").hidden = !Store.isShared() || Store.needsPin();
     if (Store.needsPin()) { closeModal(); $("nav").hidden = false; document.querySelectorAll("#nav > button[data-view]").forEach(b => b.hidden = true); $("whoLabel").textContent = ""; $("dayLabel").textContent = ""; showView("pin"); renderPin(); return; }
     document.querySelectorAll('#nav > button[data-view="sell"]').forEach(b => b.hidden = false);
@@ -854,7 +864,15 @@
   }
 
   // Offline badge: sales are kept on the device and sent when the internet is back.
-  function syncBadge() { const off = !navigator.onLine; $("sync").hidden = !off || !Store.live; $("sync").textContent = T("Offline: sales are saved and will sync", "ما في إنترنت: البيع محفوظ وبينبعت بعدين"); }
+  function syncBadge() { const off = !navigator.onLine; $("sync").hidden = !off || !Store.live; $("sync").textContent = T("Offline: sales are saved and will sync", "ما في إنترنت: البيع محفوظ وبينبعت بعدين"); if (!Store.ready && Store.live) render(); }
+  // A sale the server refused stays on screen until someone has seen it, so it can be entered again.
+  function lostBar() {
+    const l = Store.lostSales(), el = $("lost"); el.hidden = !l.length; if (!l.length) return;
+    el.innerHTML = `<div class="verdict bad"><div class="h">${T(`${l.length} sale${l.length > 1 ? "s" : ""} did not reach the system`, `${l.length} بيعة ما وصلت عالنظام`)}</div>
+      <p>${l.map(x => `${x.no ? "#" + x.no + " · " : ""}${fmtDate(x.t)} ${fmtTime(x.t)} · ${L(x.totalL)}${x.label ? " · " + esc(x.label) : ""}`).join("<br>")}</p>
+      <p>${T("Tell the owner. Enter it again if it is missing from Sales.", "خبّر المالك. سجّلها مرة تانية إذا مش موجودة بالمبيع.")}</p><button class="btn" id="lostOk" style="margin-top:8px">${T("OK, noted", "تمام، عرفت")}</button></div>`;
+  }
+  $("lost").addEventListener("click", e => { if (e.target.id === "lostOk") Store.clearLost(); });
   window.addEventListener("online", syncBadge); window.addEventListener("offline", syncBadge);
 
   // Pick up a new version: when the app comes back on screen (and every 5 minutes), reload if it changed.
@@ -866,7 +884,7 @@
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkUpdate(); });
   setInterval(checkUpdate, 5 * 60 * 1000);
 
-  Store.onChange(() => { if (!modalOpen() || $("odGo") || $("notStarted")) render(); });
+  Store.onChange(() => { lostBar(); if (!modalOpen() || $("odGo") || $("notStarted")) render(); });
   $("btnLang").addEventListener("click", () => {
     AR = !AR; try { localStorage.setItem("kj-lang", AR ? "ar" : "en"); } catch (e) {}
     applyLang(); syncBadge();
